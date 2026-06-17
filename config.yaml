@@ -1,0 +1,22 @@
+server:
+  host: "0.0.0.0"
+  port: 8080
+  read_timeout: 10s
+  write_timeout: 10s
+
+redis:
+  addr: "localhost:6379"
+  password: ""
+  db: 0
+  key_prefix: "tss20:"
+
+mongodb:
+  uri: "mongodb://localhost:27017"
+  database: "tss20"
+  battle_reports_collection: "battle_reports"
+
+game:
+  max_matches: 100
+  match_timeout: 3600
+  turn_timeout: 120
+  max_players_per_match: 2
