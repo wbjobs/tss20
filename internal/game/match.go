@@ -100,11 +100,11 @@ type Match struct {
 	cancelFunc   context.CancelFunc
 	status       MatchStatus
 	statusMu     sync.RWMutex
-	world        *ecs.World
-	grid         *hexgrid.HexGrid
-	turnSystem   *systems.TurnSystem
-	moveSystem   *systems.MovementSystem
-	attackSystem *systems.AttackSystem
+	World        *ecs.World
+	Grid         *hexgrid.HexGrid
+	TurnSystem   *systems.TurnSystem
+	MoveSystem   *systems.MovementSystem
+	AttackSystem *systems.AttackSystem
 	lastActivity time.Time
 }
 
@@ -138,11 +138,11 @@ func NewMatch(config MatchConfig) *Match {
 		Config:       config,
 		status:       MatchStatusWaiting,
 		Players:      playerMap,
-		world:        world,
-		grid:         grid,
-		turnSystem:   turnSystem,
-		moveSystem:   moveSystem,
-		attackSystem: attackSystem,
+		World:        world,
+		Grid:         grid,
+		TurnSystem:   turnSystem,
+		MoveSystem:   moveSystem,
+		AttackSystem: attackSystem,
 		eventChan:    make(chan ecs.Event, 100),
 		msgChan:      make(chan matchMessage, 200),
 		ctx:          ctx,
@@ -179,10 +179,10 @@ func (m *Match) run() {
 		ecs.EventTypeTurnEnded,
 		ecs.EventTypeGameEnded,
 	} {
-		m.world.Subscribe(eventType, eventHandler)
+		m.World.Subscribe(eventType, eventHandler)
 	}
 
-	m.turnSystem.StartTurn(m.world)
+	m.TurnSystem.StartTurn(m.World)
 
 	for {
 		select {
@@ -191,7 +191,7 @@ func (m *Match) run() {
 		case msg := <-m.msgChan:
 			m.handleMessage(msg)
 		case <-ticker.C:
-			m.world.Update(0.1)
+			m.World.Update(0.1)
 			m.checkTimeout()
 		}
 	}
@@ -202,13 +202,13 @@ func (m *Match) handleMessage(msg matchMessage) {
 	case msgAction:
 		m.processAction(*msg.action)
 	case msgQueryReachable:
-		cells, ok := m.moveSystem.GetReachableCells(m.world, msg.queryEntity, msg.queryPlayer)
+		cells, ok := m.MoveSystem.GetReachableCells(m.World, msg.queryEntity, msg.queryPlayer)
 		if msg.response != nil {
 			msg.response <- reachableResult{cells, ok}
 			close(msg.response)
 		}
 	case msgQueryAttackable:
-		targets, ok := m.attackSystem.GetAttackableTargets(m.world, msg.queryEntity, msg.queryPlayer)
+		targets, ok := m.AttackSystem.GetAttackableTargets(m.World, msg.queryEntity, msg.queryPlayer)
 		if msg.response != nil {
 			msg.response <- attackableResult{targets, ok}
 			close(msg.response)
@@ -217,23 +217,23 @@ func (m *Match) handleMessage(msg matchMessage) {
 		if msg.response != nil {
 			switch msg.queryPlayer {
 			case "currentPlayer":
-				msg.response <- m.turnSystem.GetCurrentPlayer()
+				msg.response <- m.TurnSystem.GetCurrentPlayer()
 			case "turnNumber":
-				msg.response <- m.turnSystem.GetTurnNumber()
+				msg.response <- m.TurnSystem.GetTurnNumber()
 			default:
 				msg.response <- ""
 			}
 			close(msg.response)
 		}
 	case msgQueryAllUnits:
-		units := m.moveSystem.GetEntities(m.world)
+		units := m.MoveSystem.GetEntities(m.World)
 		if msg.response != nil {
 			msg.response <- units
 			close(msg.response)
 		}
 	case msgAddUnit:
 		info := msg.addUnitInfo
-		entity := m.world.NewEntity()
+		entity := m.World.NewEntity()
 		entity.AddComponent(components.NewPositionComponent(info.coord))
 		entity.AddComponent(components.NewHealthComponent(info.template.MaxHP))
 		entity.AddComponent(components.NewAttackComponent(
@@ -252,7 +252,7 @@ func (m *Match) handleMessage(msg matchMessage) {
 		))
 		entity.AddComponent(components.NewStatusComponent())
 		entity.AddComponent(components.NewOwnerComponent(info.playerID, info.template.Name, info.unitType))
-		m.grid.SetOccupied(info.coord, uint64(entity.ID))
+		m.Grid.SetOccupied(info.coord, uint64(entity.ID))
 
 		if msg.response != nil {
 			msg.response <- entity
@@ -290,38 +290,38 @@ func (m *Match) processAction(action Action) {
 }
 
 func (m *Match) processMoveAction(action Action) {
-	if !m.turnSystem.CanAct(m.world, action.EntityID, action.PlayerID) {
+	if !m.TurnSystem.CanAct(m.World, action.EntityID, action.PlayerID) {
 		return
 	}
 
-	result, ok := m.moveSystem.ValidateMove(m.world, action.EntityID, action.TargetCoord, action.PlayerID)
+	result, ok := m.MoveSystem.ValidateMove(m.World, action.EntityID, action.TargetCoord, action.PlayerID)
 	if !ok || !result.Success {
 		return
 	}
 
-	m.moveSystem.ExecuteMove(m.world, result)
+	m.MoveSystem.ExecuteMove(m.World, result)
 }
 
 func (m *Match) processAttackAction(action Action) {
-	if !m.turnSystem.CanAct(m.world, action.EntityID, action.PlayerID) {
+	if !m.TurnSystem.CanAct(m.World, action.EntityID, action.PlayerID) {
 		return
 	}
 
-	result, ok := m.attackSystem.ValidateAttack(m.world, action.EntityID, action.TargetID, action.PlayerID)
+	result, ok := m.AttackSystem.ValidateAttack(m.World, action.EntityID, action.TargetID, action.PlayerID)
 	if !ok || !result.Success {
 		return
 	}
 
-	m.attackSystem.ExecuteAttack(m.world, result)
+	m.AttackSystem.ExecuteAttack(m.World, result)
 }
 
 func (m *Match) processEndTurnAction(action Action) {
-	if action.PlayerID != m.turnSystem.GetCurrentPlayer() {
+	if action.PlayerID != m.TurnSystem.GetCurrentPlayer() {
 		return
 	}
 
-	m.turnSystem.EndTurn(m.world)
-	m.turnSystem.StartTurn(m.world)
+	m.TurnSystem.EndTurn(m.World)
+	m.TurnSystem.StartTurn(m.World)
 }
 
 func (m *Match) processSurrenderAction(action Action) {
@@ -337,7 +337,7 @@ func (m *Match) processSurrenderAction(action Action) {
 		}
 	}
 
-	m.world.PublishEvent(ecs.Event{
+	m.World.PublishEvent(ecs.Event{
 		Type: ecs.EventTypeGameEnded,
 		Payload: systems.GameEndEventPayload{
 			WinnerPlayerID: winner,
@@ -376,7 +376,7 @@ func (m *Match) checkTimeout() {
 	if m.Config.TurnTimeout > 0 {
 		if time.Since(m.lastActivity) > m.Config.TurnTimeout {
 			m.processEndTurnAction(Action{
-				PlayerID: m.turnSystem.GetCurrentPlayer(),
+				PlayerID: m.TurnSystem.GetCurrentPlayer(),
 				Type:     ActionTypeEndTurn,
 			})
 		}

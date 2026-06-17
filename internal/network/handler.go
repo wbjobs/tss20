@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"time"
 
+	"tss20/internal/ai"
 	"tss20/internal/components"
 	"tss20/internal/ecs"
 	"tss20/internal/game"
+	"tss20/internal/replay"
 )
 
 type MessageHandler struct {
@@ -37,6 +39,16 @@ func (h *MessageHandler) HandleMessage(session *ClientSession, msg *Message) {
 		h.handleQueryAttackable(session, msg)
 	case MsgTypeChat:
 		h.handleChat(session, msg)
+	case MsgTypeCreateAIMatch:
+		h.handleCreateAIMatch(session, msg)
+	case MsgTypeQueryReplay:
+		h.handleQueryReplay(session, msg)
+	case MsgTypeQueryReplayFrame:
+		h.handleQueryReplayFrame(session, msg)
+	case MsgTypeQueryReplayInfo:
+		h.handleQueryReplayInfo(session, msg)
+	case MsgTypeSaveReplay:
+		h.handleSaveReplay(session, msg)
 	}
 }
 
@@ -350,4 +362,193 @@ func (h *MessageHandler) broadcastMatchEvents(match *game.Match) {
 			h.sendMatchState(match)
 		}
 	}
+}
+
+func (h *MessageHandler) handleCreateAIMatch(session *ClientSession, msg *Message) {
+	var req CreateAIMatchRequest
+	payloadBytes, _ := json.Marshal(msg.Payload)
+	json.Unmarshal(payloadBytes, &req)
+
+	playerID := session.PlayerID
+	if req.PlayerID != "" {
+		playerID = req.PlayerID
+	}
+
+	playerName := session.PlayerName
+	if req.PlayerName != "" {
+		playerName = req.PlayerName
+	}
+
+	difficulty := ai.AIDifficultyNormal
+	switch req.AIDifficulty {
+	case 0:
+		difficulty = ai.AIDifficultyEasy
+	case 1:
+		difficulty = ai.AIDifficultyNormal
+	case 2:
+		difficulty = ai.AIDifficultyHard
+	}
+
+	gridWidth := 8
+	gridHeight := 8
+	if req.GridWidth > 0 {
+		gridWidth = req.GridWidth
+	}
+	if req.GridHeight > 0 {
+		gridHeight = req.GridHeight
+	}
+
+	aiReq := game.CreateAIMatchRequest{
+		HumanPlayerID:   playerID,
+		HumanPlayerName: playerName,
+		AIDifficulty:    difficulty,
+		GridWidth:        gridWidth,
+		GridHeight:       gridHeight,
+		TurnTimeout:      60 * time.Second,
+		EnableReplay:     req.EnableReplay,
+	}
+
+	ext, err := h.matchManager.CreateAIMatch(aiReq)
+	if err != nil {
+		h.sendError(session, 500, "创建AI对局失败: "+err.Error())
+		return
+	}
+
+	session.MatchID = ext.ID
+	session.PlayerID = playerID
+
+	h.matchManager.SetupDefaultMatch(ext.Match)
+	ext.StartExtended()
+	ext.Start()
+
+	aiPlayerID := ""
+	if len(ext.Config.Players) > 1 {
+		aiPlayerID = ext.Config.Players[1].ID
+	}
+
+	resp := Message{
+		Type: MsgTypeReplayResult,
+		Payload: CreateAIMatchResponse{
+			Success:    true,
+			MatchID:    ext.ID,
+			AIPlayerID: aiPlayerID,
+		},
+	}
+	session.SendMessage(&resp)
+
+	h.sendMatchState(ext.Match)
+	go h.broadcastMatchEvents(ext.Match)
+}
+
+func (h *MessageHandler) handleQueryReplay(session *ClientSession, msg *Message) {
+	var req QueryReplayRequest
+	payloadBytes, _ := json.Marshal(msg.Payload)
+	json.Unmarshal(payloadBytes, &req)
+
+	replayData, err := h.matchManager.GetReplay(req.MatchID)
+	if err != nil {
+		h.sendError(session, 404, "获取录像失败: "+err.Error())
+		return
+	}
+
+	resp := Message{
+		Type: MsgTypeReplayResult,
+		Payload: QueryReplayResponse{
+			Success: true,
+			Replay:  replayData,
+		},
+	}
+	session.SendMessage(&resp)
+}
+
+func (h *MessageHandler) handleQueryReplayFrame(session *ClientSession, msg *Message) {
+	var req QueryReplayFrameRequest
+	payloadBytes, _ := json.Marshal(msg.Payload)
+	json.Unmarshal(payloadBytes, &req)
+
+	replayData, err := h.matchManager.GetReplay(req.MatchID)
+	if err != nil {
+		h.sendError(session, 404, "获取录像失败: "+err.Error())
+		return
+	}
+
+	player := replay.NewReplayPlayer(replayData)
+
+	var frame *replay.FrameSnapshot
+	var events []replay.ReplayEvent
+
+	if req.FrameNumber > 0 {
+		frame = player.GetFrameByNumber(req.FrameNumber)
+		events = player.GetEventsUpToFrame(req.FrameNumber)
+	} else if req.Timestamp > 0 {
+		frame = player.GetFrameByTimestamp(req.Timestamp)
+		events = player.GetEventsUpToTimestamp(req.Timestamp)
+	} else {
+		frame = player.GetFrameByNumber(0)
+	}
+
+	resp := Message{
+		Type: MsgTypeReplayResult,
+		Payload: QueryReplayFrameResponse{
+			Success: true,
+			Frame:   frame,
+			Events:  events,
+		},
+	}
+	session.SendMessage(&resp)
+}
+
+func (h *MessageHandler) handleQueryReplayInfo(session *ClientSession, msg *Message) {
+	var req QueryReplayInfoRequest
+	payloadBytes, _ := json.Marshal(msg.Payload)
+	json.Unmarshal(payloadBytes, &req)
+
+	replayData, err := h.matchManager.GetReplay(req.MatchID)
+	if err != nil {
+		h.sendError(session, 404, "获取录像失败: "+err.Error())
+		return
+	}
+
+	info := map[string]interface{}{
+		"match_id":    replayData.MatchID,
+		"start_time": replayData.StartTime,
+		"duration_ms": replayData.DurationMs,
+		"total_turns": replayData.TotalTurns,
+		"total_frames": replayData.TotalFrames,
+		"players":    replayData.PlayerNames,
+		"winner":     replayData.Winner,
+		"win_reason": replayData.WinReason,
+		"grid_width": replayData.GridWidth,
+		"grid_height": replayData.GridHeight,
+	}
+
+	resp := Message{
+		Type: MsgTypeReplayResult,
+		Payload: QueryReplayInfoResponse{
+			Success: true,
+			Info:    info,
+		},
+	}
+	session.SendMessage(&resp)
+}
+
+func (h *MessageHandler) handleSaveReplay(session *ClientSession, msg *Message) {
+	var req SaveReplayRequest
+	payloadBytes, _ := json.Marshal(msg.Payload)
+	json.Unmarshal(payloadBytes, &req)
+
+	replayData, err := h.matchManager.SaveReplay(req.MatchID)
+	if err != nil {
+		h.sendError(session, 500, "保存录像失败: "+err.Error())
+		return
+	}
+
+	resp := Message{
+		Type: MsgTypeReplayResult,
+		Payload: SaveReplayResponse{
+			Success:  true,
+			ReplayID: replayData.MatchID,
+		},
+	}
+	session.SendMessage(&resp)
 }

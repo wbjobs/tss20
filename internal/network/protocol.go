@@ -3,6 +3,7 @@ package network
 import (
 	"tss20/internal/ecs"
 	"tss20/internal/hexgrid"
+	"tss20/internal/replay"
 )
 
 type MessageType int
@@ -21,6 +22,12 @@ const (
 	MsgTypeQueryResult
 	MsgTypeError
 	MsgTypeChat
+	MsgTypeCreateAIMatch
+	MsgTypeQueryReplay
+	MsgTypeQueryReplayFrame
+	MsgTypeQueryReplayInfo
+	MsgTypeReplayResult
+	MsgTypeSaveReplay
 )
 
 type Message struct {
@@ -150,4 +157,67 @@ type ChatMessage struct {
 	MatchID    string `json:"match_id"`
 	Content    string `json:"content"`
 	Timestamp  int64  `json:"timestamp"`
+}
+
+type CreateAIMatchRequest struct {
+	PlayerID     string `json:"player_id"`
+	PlayerName   string `json:"player_name"`
+	AIDifficulty int    `json:"ai_difficulty"`
+	GridWidth    int    `json:"grid_width,omitempty"`
+	GridHeight   int    `json:"grid_height,omitempty"`
+	EnableReplay bool   `json:"enable_replay,omitempty"`
+}
+
+type CreateAIMatchResponse struct {
+	Success  bool   `json:"success"`
+	MatchID  string `json:"match_id,omitempty"`
+	AIPlayerID string `json:"ai_player_id,omitempty"`
+	Message  string `json:"message,omitempty"`
+}
+
+type QueryReplayRequest struct {
+	PlayerID string `json:"player_id"`
+	MatchID  string `json:"match_id"`
+}
+
+type QueryReplayResponse struct {
+	Success bool              `json:"success"`
+	Replay  *replay.BattleReplay `json:"replay,omitempty"`
+	Message string            `json:"message,omitempty"`
+}
+
+type QueryReplayFrameRequest struct {
+	PlayerID   string `json:"player_id"`
+	MatchID    string `json:"match_id"`
+	FrameNumber int   `json:"frame_number,omitempty"`
+	Timestamp  int64  `json:"timestamp,omitempty"`
+}
+
+type QueryReplayFrameResponse struct {
+	Success bool                  `json:"success"`
+	Frame   *replay.FrameSnapshot `json:"frame,omitempty"`
+	Events  []replay.ReplayEvent  `json:"events,omitempty"`
+	Message string                `json:"message,omitempty"`
+}
+
+type QueryReplayInfoRequest struct {
+	PlayerID string `json:"player_id"`
+	MatchID  string `json:"match_id"`
+}
+
+type QueryReplayInfoResponse struct {
+	Success bool                   `json:"success"`
+	Info    map[string]interface{} `json:"info,omitempty"`
+	Message string                 `json:"message,omitempty"`
+}
+
+type SaveReplayRequest struct {
+	PlayerID string `json:"player_id"`
+	MatchID  string `json:"match_id"`
+}
+
+type SaveReplayResponse struct {
+	Success  bool   `json:"success"`
+	ReplayID string `json:"replay_id,omitempty"`
+	Message  string `json:"message,omitempty"`
 }

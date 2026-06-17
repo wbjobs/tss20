@@ -9,6 +9,7 @@ import (
 	"go.mongodb.org/mongo-driver/mongo/options"
 	"tss20/internal/config"
 	"tss20/internal/ecs"
+	"tss20/internal/replay"
 	"tss20/internal/systems"
 )
 
@@ -33,10 +34,11 @@ type BattleReport struct {
 }
 
 type MongoStore struct {
-	client     *mongo.Client
-	database   *mongo.Database
-	collection *mongo.Collection
-	ctx        context.Context
+	client           *mongo.Client
+	database         *mongo.Database
+	collection       *mongo.Collection
+	replayCollection *mongo.Collection
+	ctx              context.Context
 }
 
 func NewMongoStore(cfg *config.MongoDBConfig) (*MongoStore, error) {
@@ -54,12 +56,14 @@ func NewMongoStore(cfg *config.MongoDBConfig) (*MongoStore, error) {
 
 	database := client.Database(cfg.Database)
 	collection := database.Collection(cfg.BattleReportsCollection)
+	replayCollection := database.Collection("battle_replays")
 
 	return &MongoStore{
-		client:     client,
-		database:   database,
-		collection: collection,
-		ctx:        context.Background(),
+		client:           client,
+		database:         database,
+		collection:       collection,
+		replayCollection: replayCollection,
+		ctx:              context.Background(),
 	}, nil
 }
 
@@ -168,4 +172,83 @@ func (l *BattleEventListener) HandleEvent(event ecs.Event) {
 
 func (l *BattleEventListener) OnGameEnded(payload systems.GameEndEventPayload, totalTurns int) {
 	l.builder.SetResult(payload.WinnerPlayerID, payload.Reason, totalTurns)
+}
+
+func (m *MongoStore) SaveReplay(replayData *replay.CompressedReplay) error {
+	_, err := m.replayCollection.InsertOne(m.ctx, replayData)
+	return err
+}
+
+func (m *MongoStore) GetCompressedReplay(replayID string) (*replay.CompressedReplay, error) {
+	var compressed replay.CompressedReplay
+	err := m.replayCollection.FindOne(m.ctx, bson.M{"_id": replayID}).Decode(&compressed)
+	if err != nil {
+		return nil, err
+	}
+	return &compressed, nil
+}
+
+func (m *MongoStore) GetCompressedReplayByMatch(matchID string) (*replay.CompressedReplay, error) {
+	var compressed replay.CompressedReplay
+	err := m.replayCollection.FindOne(m.ctx, bson.M{"match_id": matchID}).Decode(&compressed)
+	if err != nil {
+		return nil, err
+	}
+	return &compressed, nil
+}
+
+func (m *MongoStore) GetReplay(replayID string) (*replay.BattleReplay, error) {
+	compressed, err := m.GetCompressedReplay(replayID)
+	if err != nil {
+		return nil, err
+	}
+	return replay.DecompressReplay(compressed)
+}
+
+func (m *MongoStore) GetReplayByMatch(matchID string) (*replay.BattleReplay, error) {
+	compressed, err := m.GetCompressedReplayByMatch(matchID)
+	if err != nil {
+		return nil, err
+	}
+	return replay.DecompressReplay(compressed)
+}
+
+func (m *MongoStore) ListReplays(limit int64) ([]replay.CompressedReplay, error) {
+	opts := options.Find().SetSort(bson.M{"created_at": -1}).SetLimit(limit)
+	cursor, err := m.replayCollection.Find(m.ctx, bson.M{}, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer cursor.Close(m.ctx)
+
+	var replays []replay.CompressedReplay
+	if err := cursor.All(m.ctx, &replays); err != nil {
+		return nil, err
+	}
+	return replays, nil
+}
+
+func (m *MongoStore) ListReplaysByPlayer(playerID string, limit int64) ([]replay.CompressedReplay, error) {
+	opts := options.Find().SetSort(bson.M{"created_at": -1}).SetLimit(limit)
+	cursor, err := m.replayCollection.Find(m.ctx, bson.M{
+		"$or": []bson.M{
+			{"player_0": playerID},
+			{"player_1": playerID},
+		},
+	}, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer cursor.Close(m.ctx)
+
+	var replays []replay.CompressedReplay
+	if err := cursor.All(m.ctx, &replays); err != nil {
+		return nil, err
+	}
+	return replays, nil
+}
+
+func (m *MongoStore) DeleteReplay(replayID string) error {
+	_, err := m.replayCollection.DeleteOne(m.ctx, bson.M{"_id": replayID})
+	return err
 }
