@@ -21,16 +21,16 @@ const (
 )
 
 type PlayerInfo struct {
-	ID       string
-	Name     string
+	ID        string
+	Name      string
 	Connected bool
 }
 
 type MatchConfig struct {
-	ID         string
-	Players    []PlayerInfo
-	GridWidth  int
-	GridHeight int
+	ID          string
+	Players     []PlayerInfo
+	GridWidth   int
+	GridHeight  int
 	TurnTimeout time.Duration
 }
 
@@ -44,32 +44,67 @@ const (
 )
 
 type Action struct {
-	Type       ActionType
-	PlayerID   string
-	EntityID   ecs.EntityID
+	Type        ActionType
+	PlayerID    string
+	EntityID    ecs.EntityID
 	TargetCoord hexgrid.HexCoord
-	TargetID   ecs.EntityID
-	Timestamp  time.Time
+	TargetID    ecs.EntityID
+	Timestamp   time.Time
+}
+
+type msgType int
+
+const (
+	msgAction msgType = iota
+	msgQueryReachable
+	msgQueryAttackable
+	msgQueryState
+	msgQueryAllUnits
+	msgAddUnit
+	msgStop
+)
+
+type matchMessage struct {
+	msgType     msgType
+	action      *Action
+	queryEntity ecs.EntityID
+	queryPlayer string
+	addUnitInfo *addUnitInfo
+	response    chan interface{}
+}
+
+type addUnitInfo struct {
+	playerID string
+	unitType string
+	coord    hexgrid.HexCoord
+	template *components.UnitTemplate
+}
+
+type reachableResult struct {
+	cells map[hexgrid.HexCoord]int
+	ok    bool
+}
+
+type attackableResult struct {
+	targets []ecs.EntityID
+	ok      bool
 }
 
 type Match struct {
-	ID         string
-	Config     MatchConfig
-	Status     MatchStatus
-	World      *ecs.World
-	Grid       *hexgrid.HexGrid
-	TurnSystem *systems.TurnSystem
-	MoveSystem *systems.MovementSystem
-	AttackSystem *systems.AttackSystem
-
-	Players map[string]*PlayerInfo
-
-	actionChan   chan Action
+	ID           string
+	Config       MatchConfig
+	Players      map[string]*PlayerInfo
 	eventChan    chan ecs.Event
-
+	msgChan      chan matchMessage
 	ctx          context.Context
 	cancelFunc   context.CancelFunc
-	mu           sync.RWMutex
+	status       MatchStatus
+	statusMu     sync.RWMutex
+	world        *ecs.World
+	grid         *hexgrid.HexGrid
+	turnSystem   *systems.TurnSystem
+	moveSystem   *systems.MovementSystem
+	attackSystem *systems.AttackSystem
 	lastActivity time.Time
 }
 
@@ -101,15 +136,15 @@ func NewMatch(config MatchConfig) *Match {
 	return &Match{
 		ID:           config.ID,
 		Config:       config,
-		Status:       MatchStatusWaiting,
-		World:        world,
-		Grid:         grid,
-		TurnSystem:   turnSystem,
-		MoveSystem:   moveSystem,
-		AttackSystem: attackSystem,
+		status:       MatchStatusWaiting,
 		Players:      playerMap,
-		actionChan:   make(chan Action, 100),
+		world:        world,
+		grid:         grid,
+		turnSystem:   turnSystem,
+		moveSystem:   moveSystem,
+		attackSystem: attackSystem,
 		eventChan:    make(chan ecs.Event, 100),
+		msgChan:      make(chan matchMessage, 200),
 		ctx:          ctx,
 		cancelFunc:   cancel,
 		lastActivity: time.Now(),
@@ -117,9 +152,9 @@ func NewMatch(config MatchConfig) *Match {
 }
 
 func (m *Match) Start() {
-	m.mu.Lock()
-	m.Status = MatchStatusPlaying
-	m.mu.Unlock()
+	m.statusMu.Lock()
+	m.status = MatchStatusPlaying
+	m.statusMu.Unlock()
 
 	go m.run()
 }
@@ -144,30 +179,101 @@ func (m *Match) run() {
 		ecs.EventTypeTurnEnded,
 		ecs.EventTypeGameEnded,
 	} {
-		m.World.Subscribe(eventType, eventHandler)
+		m.world.Subscribe(eventType, eventHandler)
 	}
 
-	m.TurnSystem.StartTurn(m.World)
+	m.turnSystem.StartTurn(m.world)
 
 	for {
 		select {
 		case <-m.ctx.Done():
 			return
-		case action := <-m.actionChan:
-			m.processAction(action)
+		case msg := <-m.msgChan:
+			m.handleMessage(msg)
 		case <-ticker.C:
-			m.World.Update(0.1)
+			m.world.Update(0.1)
 			m.checkTimeout()
 		}
 	}
 }
 
+func (m *Match) handleMessage(msg matchMessage) {
+	switch msg.msgType {
+	case msgAction:
+		m.processAction(*msg.action)
+	case msgQueryReachable:
+		cells, ok := m.moveSystem.GetReachableCells(m.world, msg.queryEntity, msg.queryPlayer)
+		if msg.response != nil {
+			msg.response <- reachableResult{cells, ok}
+			close(msg.response)
+		}
+	case msgQueryAttackable:
+		targets, ok := m.attackSystem.GetAttackableTargets(m.world, msg.queryEntity, msg.queryPlayer)
+		if msg.response != nil {
+			msg.response <- attackableResult{targets, ok}
+			close(msg.response)
+		}
+	case msgQueryState:
+		if msg.response != nil {
+			switch msg.queryPlayer {
+			case "currentPlayer":
+				msg.response <- m.turnSystem.GetCurrentPlayer()
+			case "turnNumber":
+				msg.response <- m.turnSystem.GetTurnNumber()
+			default:
+				msg.response <- ""
+			}
+			close(msg.response)
+		}
+	case msgQueryAllUnits:
+		units := m.moveSystem.GetEntities(m.world)
+		if msg.response != nil {
+			msg.response <- units
+			close(msg.response)
+		}
+	case msgAddUnit:
+		info := msg.addUnitInfo
+		entity := m.world.NewEntity()
+		entity.AddComponent(components.NewPositionComponent(info.coord))
+		entity.AddComponent(components.NewHealthComponent(info.template.MaxHP))
+		entity.AddComponent(components.NewAttackComponent(
+			info.template.AttackPower,
+			info.template.MinAttackRange,
+			info.template.MaxAttackRange,
+			components.AttackType(info.template.AttackType),
+		))
+		entity.AddComponent(components.NewMovementComponent(info.template.Movement))
+		entity.AddComponent(components.NewAttributeComponent(
+			components.UnitAttribute(info.template.Attribute),
+			info.template.Defense,
+			info.template.MagicDefense,
+			info.template.Speed,
+			info.template.Luck,
+		))
+		entity.AddComponent(components.NewStatusComponent())
+		entity.AddComponent(components.NewOwnerComponent(info.playerID, info.template.Name, info.unitType))
+		m.grid.SetOccupied(info.coord, uint64(entity.ID))
+
+		if msg.response != nil {
+			msg.response <- entity
+			close(msg.response)
+		}
+	case msgStop:
+		m.statusMu.Lock()
+		m.status = MatchStatusFinished
+		m.statusMu.Unlock()
+		m.cancelFunc()
+	}
+}
+
 func (m *Match) processAction(action Action) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	defer func() { m.lastActivity = time.Now() }()
 
-	if m.Status != MatchStatusPlaying {
+	m.statusMu.RLock()
+	status := m.status
+	m.statusMu.RUnlock()
+
+	if status != MatchStatusPlaying {
 		return
 	}
 
@@ -184,42 +290,45 @@ func (m *Match) processAction(action Action) {
 }
 
 func (m *Match) processMoveAction(action Action) {
-	if !m.TurnSystem.CanAct(m.World, action.EntityID, action.PlayerID) {
+	if !m.turnSystem.CanAct(m.world, action.EntityID, action.PlayerID) {
 		return
 	}
 
-	result, ok := m.MoveSystem.ValidateMove(m.World, action.EntityID, action.TargetCoord, action.PlayerID)
+	result, ok := m.moveSystem.ValidateMove(m.world, action.EntityID, action.TargetCoord, action.PlayerID)
 	if !ok || !result.Success {
 		return
 	}
 
-	m.MoveSystem.ExecuteMove(m.World, result)
+	m.moveSystem.ExecuteMove(m.world, result)
 }
 
 func (m *Match) processAttackAction(action Action) {
-	if !m.TurnSystem.CanAct(m.World, action.EntityID, action.PlayerID) {
+	if !m.turnSystem.CanAct(m.world, action.EntityID, action.PlayerID) {
 		return
 	}
 
-	result, ok := m.AttackSystem.ValidateAttack(m.World, action.EntityID, action.TargetID, action.PlayerID)
+	result, ok := m.attackSystem.ValidateAttack(m.world, action.EntityID, action.TargetID, action.PlayerID)
 	if !ok || !result.Success {
 		return
 	}
 
-	m.AttackSystem.ExecuteAttack(m.World, result)
+	m.attackSystem.ExecuteAttack(m.world, result)
 }
 
 func (m *Match) processEndTurnAction(action Action) {
-	if action.PlayerID != m.TurnSystem.GetCurrentPlayer() {
+	if action.PlayerID != m.turnSystem.GetCurrentPlayer() {
 		return
 	}
 
-	m.TurnSystem.EndTurn(m.World)
-	m.TurnSystem.StartTurn(m.World)
+	m.turnSystem.EndTurn(m.world)
+	m.turnSystem.StartTurn(m.world)
 }
 
 func (m *Match) processSurrenderAction(action Action) {
-	m.Status = MatchStatusFinished
+	m.statusMu.Lock()
+	m.status = MatchStatusFinished
+	m.statusMu.Unlock()
+
 	winner := ""
 	for _, p := range m.Config.Players {
 		if p.ID != action.PlayerID {
@@ -228,7 +337,7 @@ func (m *Match) processSurrenderAction(action Action) {
 		}
 	}
 
-	m.World.PublishEvent(ecs.Event{
+	m.world.PublishEvent(ecs.Event{
 		Type: ecs.EventTypeGameEnded,
 		Payload: systems.GameEndEventPayload{
 			WinnerPlayerID: winner,
@@ -238,11 +347,21 @@ func (m *Match) processSurrenderAction(action Action) {
 }
 
 func (m *Match) SubmitAction(action Action) bool {
-	if m.Status != MatchStatusPlaying {
+	m.statusMu.RLock()
+	status := m.status
+	m.statusMu.RUnlock()
+
+	if status != MatchStatusPlaying {
 		return false
 	}
+
+	msg := matchMessage{
+		msgType: msgAction,
+		action:  &action,
+	}
+
 	select {
-	case m.actionChan <- action:
+	case m.msgChan <- msg:
 		return true
 	default:
 		return false
@@ -257,7 +376,7 @@ func (m *Match) checkTimeout() {
 	if m.Config.TurnTimeout > 0 {
 		if time.Since(m.lastActivity) > m.Config.TurnTimeout {
 			m.processEndTurnAction(Action{
-				PlayerID: m.TurnSystem.GetCurrentPlayer(),
+				PlayerID: m.turnSystem.GetCurrentPlayer(),
 				Type:     ActionTypeEndTurn,
 			})
 		}
@@ -265,66 +384,152 @@ func (m *Match) checkTimeout() {
 }
 
 func (m *Match) Stop() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.Status = MatchStatusFinished
-	m.cancelFunc()
+	msg := matchMessage{
+		msgType: msgStop,
+	}
+	select {
+	case m.msgChan <- msg:
+	default:
+		m.cancelFunc()
+	}
 }
 
 func (m *Match) GetStatus() MatchStatus {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.Status
+	m.statusMu.RLock()
+	defer m.statusMu.RUnlock()
+	return m.status
 }
 
 func (m *Match) GetCurrentPlayer() string {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.TurnSystem.GetCurrentPlayer()
+	resp := make(chan interface{}, 1)
+	msg := matchMessage{
+		msgType:     msgQueryState,
+		queryPlayer: "currentPlayer",
+		response:    resp,
+	}
+
+	select {
+	case m.msgChan <- msg:
+		select {
+		case result := <-resp:
+			return result.(string)
+		case <-time.After(5 * time.Second):
+			return ""
+		}
+	case <-time.After(5 * time.Second):
+		return ""
+	}
 }
 
 func (m *Match) GetTurnNumber() int {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.TurnSystem.GetTurnNumber()
+	resp := make(chan interface{}, 1)
+	msg := matchMessage{
+		msgType:     msgQueryState,
+		queryPlayer: "turnNumber",
+		response:    resp,
+	}
+
+	select {
+	case m.msgChan <- msg:
+		select {
+		case result := <-resp:
+			return result.(int)
+		case <-time.After(5 * time.Second):
+			return 0
+		}
+	case <-time.After(5 * time.Second):
+		return 0
+	}
 }
 
 func (m *Match) AddUnit(playerID string, unitType string, coord hexgrid.HexCoord, unit *components.UnitTemplate) *ecs.Entity {
-	entity := m.World.NewEntity()
+	resp := make(chan interface{}, 1)
+	msg := matchMessage{
+		msgType: msgAddUnit,
+		addUnitInfo: &addUnitInfo{
+			playerID: playerID,
+			unitType: unitType,
+			coord:    coord,
+			template: unit,
+		},
+		response: resp,
+	}
 
-	entity.AddComponent(components.NewPositionComponent(coord))
-	entity.AddComponent(components.NewHealthComponent(unit.MaxHP))
-	entity.AddComponent(components.NewAttackComponent(unit.AttackPower, unit.MinAttackRange, unit.MaxAttackRange, components.AttackType(unit.AttackType)))
-	entity.AddComponent(components.NewMovementComponent(unit.Movement))
-	entity.AddComponent(components.NewAttributeComponent(
-		components.UnitAttribute(unit.Attribute),
-		unit.Defense,
-		unit.MagicDefense,
-		unit.Speed,
-		unit.Luck,
-	))
-	entity.AddComponent(components.NewStatusComponent())
-	entity.AddComponent(components.NewOwnerComponent(playerID, unit.Name, unitType))
-
-	m.Grid.SetOccupied(coord, uint64(entity.ID))
-
-	return entity
+	select {
+	case m.msgChan <- msg:
+		select {
+		case result := <-resp:
+			return result.(*ecs.Entity)
+		case <-time.After(5 * time.Second):
+			return nil
+		}
+	case <-time.After(5 * time.Second):
+		return nil
+	}
 }
 
 func (m *Match) GetReachableCells(entityID ecs.EntityID, playerID string) (map[hexgrid.HexCoord]int, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.MoveSystem.GetReachableCells(m.World, entityID, playerID)
+	resp := make(chan interface{}, 1)
+	msg := matchMessage{
+		msgType:     msgQueryReachable,
+		queryEntity: entityID,
+		queryPlayer: playerID,
+		response:    resp,
+	}
+
+	select {
+	case m.msgChan <- msg:
+		select {
+		case result := <-resp:
+			r := result.(reachableResult)
+			return r.cells, r.ok
+		case <-time.After(5 * time.Second):
+			return nil, false
+		}
+	case <-time.After(5 * time.Second):
+		return nil, false
+	}
 }
 
 func (m *Match) GetAttackableTargets(entityID ecs.EntityID, playerID string) ([]ecs.EntityID, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.AttackSystem.GetAttackableTargets(m.World, entityID, playerID)
+	resp := make(chan interface{}, 1)
+	msg := matchMessage{
+		msgType:     msgQueryAttackable,
+		queryEntity: entityID,
+		queryPlayer: playerID,
+		response:    resp,
+	}
+
+	select {
+	case m.msgChan <- msg:
+		select {
+		case result := <-resp:
+			r := result.(attackableResult)
+			return r.targets, r.ok
+		case <-time.After(5 * time.Second):
+			return nil, false
+		}
+	case <-time.After(5 * time.Second):
+		return nil, false
+	}
 }
 
 func (m *Match) GetAllUnits() []*ecs.Entity {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.MoveSystem.GetEntities(m.World)
+	resp := make(chan interface{}, 1)
+	msg := matchMessage{
+		msgType:  msgQueryAllUnits,
+		response: resp,
+	}
+
+	select {
+	case m.msgChan <- msg:
+		select {
+		case result := <-resp:
+			return result.([]*ecs.Entity)
+		case <-time.After(5 * time.Second):
+			return nil
+		}
+	case <-time.After(5 * time.Second):
+		return nil
+	}
 }

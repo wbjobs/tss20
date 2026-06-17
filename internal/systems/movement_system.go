@@ -10,10 +10,11 @@ import (
 type MovementSystem struct {
 	*ecs.BaseSystem
 	Grid       *hexgrid.HexGrid
-	PathFinder *pathfinding.PathFinder
+	PathFinder *pathfinding.OptimizedPathFinder
 }
 
 func NewMovementSystem(grid *hexgrid.HexGrid) *MovementSystem {
+	config := pathfinding.DefaultConfig
 	return &MovementSystem{
 		BaseSystem: ecs.NewBaseSystem(
 			ecs.ComponentTypePosition,
@@ -22,7 +23,20 @@ func NewMovementSystem(grid *hexgrid.HexGrid) *MovementSystem {
 			ecs.ComponentTypeStatus,
 		),
 		Grid:       grid,
-		PathFinder: pathfinding.NewPathFinder(grid),
+		PathFinder: pathfinding.NewOptimizedPathFinder(grid, config),
+	}
+}
+
+func NewMovementSystemWithConfig(grid *hexgrid.HexGrid, config pathfinding.PathFinderConfig) *MovementSystem {
+	return &MovementSystem{
+		BaseSystem: ecs.NewBaseSystem(
+			ecs.ComponentTypePosition,
+			ecs.ComponentTypeMovement,
+			ecs.ComponentTypeOwner,
+			ecs.ComponentTypeStatus,
+		),
+		Grid:       grid,
+		PathFinder: pathfinding.NewOptimizedPathFinder(grid, config),
 	}
 }
 
